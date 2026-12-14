@@ -9,7 +9,6 @@ from __future__ import annotations
 from datetime import datetime, timedelta
 
 from sire.assumptions import (
-    MIN_BOOKING_DURATION_S,
     NOMINAL_PLAYBACK_FRACTION,
     PAYLOAD_RATE_FLOOR_BPS,
     PLAN_PROVIDER,
@@ -20,7 +19,9 @@ from sire.assumptions import (
 from fss.assumptions import (
     AWS_LEAD_S,
     AWS_X_USD_PER_MIN,
+    BILLING_MINIMUM_S,
     EXTERNAL_LEAD_S,
+    HANDOVER_GUARD_S,
     KSAT_LEAD_S,
     KSAT_S_USD_PER_MIN,
     KSAT_X_USD_PER_MIN,
@@ -49,6 +50,7 @@ def replan(
     *,
     seed: int,
     avoid: frozenset[str] | set[str] = frozenset(),
+    decline_earliest_trims: int = 0,
 ) -> list[Booking]:
     """Edit a copy of ``bookings`` for contacts that are still movable at ``now``."""
     current = [item.clone() for item in bookings]
@@ -60,7 +62,7 @@ def replan(
         changed = _reject_mask(current, now) or changed
         changed = _clear_outages(world, current, now) or changed
         changed = _resolve_stations(world, current, now, seed) or changed
-        changed = _trim_handovers(current, now, seed) or changed
+        changed = _trim_handovers(current, now, seed, decline_earliest_trims) or changed
         changed = _accept_offers(world, current, now) or changed
         if not changed:
             break
@@ -92,8 +94,28 @@ def invoice_usd(booking: Booking) -> float:
     """Fictional contract cost of one booking. Cancelled rows are zero."""
     if booking.status == "cancelled" or not booking.invoices:
         return 0.0
-    minutes = max(duration_s(booking) / 60.0, MIN_BOOKING_DURATION_S / 60.0)
+    minutes = max(duration_s(booking) / 60.0, BILLING_MINIMUM_S / 60.0)
     return minutes * _rate_usd(booking)
+
+
+def savings_breakdown(baseline: list[Booking], replanned: list[Booking]) -> tuple[float, float]:
+    """Dollars dropped by cancellation, then by a pro-rata shorten."""
+    before = {item.contact_id: item for item in baseline}
+    cancelled = 0.0
+    trimmed = 0.0
+    for item in replanned:
+        prior = before.get(item.contact_id)
+        if prior is None:
+            continue
+        old = invoice_usd(prior)
+        new = invoice_usd(item)
+        if old <= new + 1e-9:
+            continue
+        if item.status == "cancelled":
+            cancelled += old - new
+        else:
+            trimmed += old - new
+    return cancelled, trimmed
 
 
 def duration_s(booking: Booking) -> float:
@@ -163,9 +185,10 @@ def dump_size(booking: Booking, bookings: list[Booking], seed: int) -> float:
     preferred = max(group, key=lambda item: (_capacity(item), _dish_key(item, seed)))
     if preferred.contact_id != booking.contact_id:
         return 0.0
-    if _station_loser(booking, bookings, seed):
-        return 0.0
-    useful = max(0.0, duration_s(booking) - _handover_withhold(booking, bookings, seed))
+    withheld = _handover_withhold(booking, bookings, seed) + _station_withhold(
+        booking, bookings, seed
+    )
+    useful = max(0.0, duration_s(booking) - withheld)
     rate = booking.rate_bps or 0.0
     return NOMINAL_PLAYBACK_FRACTION * rate * useful / 8.0
 
@@ -441,10 +464,8 @@ def _free_sibling(world: World, booking: Booking, bookings: list[Booking]) -> St
         and station.id != booking.station_id
     ]
     candidates.sort(key=lambda station: station.id)
-    start = booking.aos - timedelta(seconds=SETUP_SECONDS)
-    end = booking.los + timedelta(seconds=TEARDOWN_SECONDS)
     for station in candidates:
-        if _idle(station.id, start, end, bookings, booking.contact_id):
+        if _idle(station.id, booking.aos, booking.los, bookings, booking.contact_id):
             return station
     return None
 
@@ -461,13 +482,30 @@ def _idle(
             continue
         if other.station_id != station_id:
             continue
-        if other.aos < end and other.los > start:
+        if _turnaround_overlaps(start, end, other.aos, other.los):
             return False
     return True
 
 
-def _trim_handovers(bookings: list[Booking], now: datetime, seed: int) -> bool:
+def _turnaround_overlaps(
+    left_aos: datetime,
+    left_los: datetime,
+    right_aos: datetime,
+    right_los: datetime,
+) -> bool:
+    """True when either pass would steal the other's setup or teardown."""
+    left_start = left_aos - timedelta(seconds=SETUP_SECONDS)
+    left_end = left_los + timedelta(seconds=TEARDOWN_SECONDS)
+    right_start = right_aos - timedelta(seconds=SETUP_SECONDS)
+    right_end = right_los + timedelta(seconds=TEARDOWN_SECONDS)
+    return left_start < right_end and right_start < left_end
+
+
+def _trim_handovers(
+    bookings: list[Booking], now: datetime, seed: int, decline_earliest: int
+) -> bool:
     changed = False
+    declined = sum(1 for item in bookings if item.change == "declined")
     active = [item for item in _occupying(bookings) if item.payload]
     pairs: list[tuple[Booking, Booking]] = []
     for index, left in enumerate(active):
@@ -487,9 +525,16 @@ def _trim_handovers(bookings: list[Booking], now: datetime, seed: int) -> bool:
             continue
         slower = left if _payload_key(left, seed) < _payload_key(right, seed) else right
         faster = right if slower is left else left
-        if frozen(slower, now) or slower.pinned:
+        if frozen(slower, now) or slower.pinned or slower.change == "declined":
             continue
-        piece = _outside(slower, faster.aos, faster.los)
+        if declined < decline_earliest:
+            slower.change = "declined"
+            slower.reason = "provider declined the shorten"
+            declined += 1
+            changed = True
+            continue
+        guard = timedelta(seconds=HANDOVER_GUARD_S)
+        piece = _outside(slower, faster.aos - guard, faster.los + guard)
         if piece is None or (piece[1] - piece[0]).total_seconds() < REMAINDER_MIN_S:
             _cancel(slower, "handover remainder below 60 s")
         else:
@@ -514,13 +559,7 @@ def _accept_offers(world: World, bookings: list[Booking], now: datetime) -> bool
             continue
         if _blackout(world, booking):
             continue
-        if not _idle(
-            booking.station_id,
-            booking.aos - timedelta(seconds=SETUP_SECONDS),
-            booking.los + timedelta(seconds=TEARDOWN_SECONDS),
-            bookings,
-            booking.contact_id,
-        ):
+        if not _idle(booking.station_id, booking.aos, booking.los, bookings, booking.contact_id):
             continue
         if _satellite_busy(booking, bookings):
             continue
@@ -545,7 +584,10 @@ def _satellite_busy(booking: Booking, bookings: list[Booking]) -> bool:
     return False
 
 
-def _station_loser(booking: Booking, bookings: list[Booking], seed: int) -> bool:
+def _station_withhold(booking: Booking, bookings: list[Booking], seed: int) -> float:
+    """Seconds the higher spacecraft already has the dish. The tail still delivers."""
+    withheld = 0.0
+    own = _dish_key(booking, seed)
     for other in bookings:
         if other.contact_id == booking.contact_id or other.status == "cancelled":
             continue
@@ -553,11 +595,12 @@ def _station_loser(booking: Booking, bookings: list[Booking], seed: int) -> bool
             continue
         if other.satellite_id == booking.satellite_id:
             continue
-        if overlap_s(booking, other) <= 0:
+        shared = overlap_s(booking, other)
+        if shared <= 0:
             continue
-        if _dish_key(booking, seed) < _dish_key(other, seed):
-            return True
-    return False
+        if own < _dish_key(other, seed):
+            withheld += shared
+    return min(withheld, duration_s(booking))
 
 
 def _handover_withhold(booking: Booking, bookings: list[Booking], seed: int) -> float:

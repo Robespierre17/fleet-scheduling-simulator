@@ -35,6 +35,12 @@ def test_plan_writes_html_and_json(tmp_path: Path) -> None:
     assert '"schema_version": "1.0.0"' in document.read_text(encoding="utf-8")
 
 
+def test_summary_wake_inside_the_ksat_lead_keeps_the_conflict() -> None:
+    result = runner.invoke(app, ["summary", "--wake", "2027-01-23T20:00:00Z"])
+    assert result.exit_code == 0, result.stdout + result.stderr
+    assert "8 min -> 8 min" in result.stdout
+
+
 def test_missing_file_fails() -> None:
     result = runner.invoke(app, ["summary", "/tmp/not-a-timeline.json"])
     assert result.exit_code == 1

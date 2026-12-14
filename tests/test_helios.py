@@ -35,6 +35,11 @@ def test_assumptions_name_the_contract() -> None:
     assert "external spacecraft" in text
     assert "Aurora Agri" in text
     assert "not a claim of a global optimum" in text
+    assert "synthetic" in text
+    assert "pro rata" in text
+    assert "provider must accept" in text
+    assert "framing overhead" in text
+    assert "counterfactual" in text
 
 
 def test_wakes_change_only_what_the_lead_time_allows() -> None:
@@ -65,15 +70,47 @@ def test_headline_deltas_match_the_week() -> None:
     report = run_helios()
     assert report.seed == SEED
     assert report.external_passes == 0
-    assert report.delivered_bytes.replanned > report.delivered_bytes.baseline
-    assert report.cost_usd.replanned < report.cost_usd.baseline
-    assert report.latency_seconds.replanned < report.latency_seconds.baseline
-    assert report.deadline_fraction.replanned > report.deadline_fraction.baseline
-    assert report.station_conflict_seconds.replanned == 0
+    delta = report.delivered_bytes.replanned - report.delivered_bytes.baseline
+    assert delta == -3_375_000_000.0
+    assert report.rescued_pass_bytes == 8_133_750_000.0
+    assert report.shorten_bytes == 11_508_750_000.0
+    assert report.cost_cancelled_usd == 198.73333333333332
+    assert report.cost_trimmed_usd == 1045.8
+    assert report.latency_seconds.baseline == 26635.020425098643
+    assert report.latency_seconds.replanned == 26848.40477884014
+    assert report.unweighted_latency_seconds.baseline == 45513.44869303771
+    assert report.unweighted_latency_seconds.replanned == 46213.627938320715
+    assert report.deadline_fraction.baseline == 0.8843537414965986
+    assert report.deadline_fraction.replanned == 0.8843537414965986
     assert report.station_conflict_seconds.baseline == 482
-    assert report.unrecovered_bytes == pytest_unrecovered()
-    assert "1.06 GB" in report.notes[0] or "1.06 GB" in " ".join(report.notes)
+    assert report.station_conflict_seconds.replanned == 0
+    assert report.playback_latency_seconds.baseline == 42779.61226183334
+    assert report.playback_latency_seconds.replanned == 26635.020425098643
+    assert report.playback_unweighted_latency_seconds.baseline == 42936.6232213396
+    assert report.playback_unweighted_latency_seconds.replanned == 45513.44869303771
+    assert report.playback_deadline_fraction.baseline == 0.34523809523809523
+    assert report.playback_deadline_fraction.replanned == 0.8843537414965986
+    assert (
+        report.playback_left_on_board_bytes.baseline
+        == report.playback_left_on_board_bytes.replanned
+    )
+    assert report.playback_left_on_board_bytes.baseline == 234_013_449_137.0
+    assert len(report.ablation) == 4
+    booked_fifo = report.ablation[0]
+    booked_priority = report.ablation[1]
+    assert booked_fifo.plan == "baseline" and booked_fifo.playback == "fifo"
+    assert booked_priority.playback == "priority"
+    assert booked_fifo.delivered_bytes == booked_priority.delivered_bytes
+    assert booked_priority.latency_seconds < booked_fifo.latency_seconds
+    assert booked_priority.unweighted_latency_seconds > booked_fifo.unweighted_latency_seconds
+    archive = next(row for row in report.customers if row.customer_id == "archive-coop")
+    assert archive.fifo_undelivered_bytes == 54_000_000_000.0
+    assert archive.priority_undelivered_bytes == 187_958_199_137.0
+    assert report.unrecovered_bytes == physical_loss_bytes()
+    assert report.accounted_loss_bytes > 25.32e9
+    assert "1.06 GB" in report.notes[0]
     assert any("TR-4" in note for note in report.notes)
+    assert any("does not bind" in note for note in report.notes)
     assert report.focus is not None
     assert report.focus.bars
     built = build_world(load_timeline())
@@ -84,7 +121,16 @@ def test_headline_deltas_match_the_week() -> None:
     assert dump_report(report) == dump_report(again)
 
 
-def pytest_unrecovered() -> float:
+def test_a_late_wake_cannot_move_the_troll_conflict() -> None:
+    late = datetime(2027, 1, 23, 20, 0, tzinfo=UTC)
+    report = run_helios(wakes=helios_wakes(ops_at=late))
+    assert report.station_conflict_seconds.baseline == 482
+    assert report.station_conflict_seconds.replanned == 482
+    delta = report.delivered_bytes.replanned - report.delivered_bytes.baseline
+    assert delta == -1_518_750_000.0
+
+
+def physical_loss_bytes() -> float:
     from sire.replay import build_replay
 
     return build_replay(load_timeline()).headlines.physical_loss_bytes
@@ -100,6 +146,9 @@ def test_page_is_self_contained() -> None:
     assert "Troll" in page or "TR-4" in page
     assert "Assumptions" in page
     assert "one-shot" in page
+    assert "Ablation" in page
+    assert "Archive Co-op" in page
+    assert "synthetic" in page.lower() or "Synthetic" in page
 
 
 def test_external_member_is_a_fleet_peer() -> None:
@@ -152,3 +201,15 @@ def test_external_member_is_a_fleet_peer() -> None:
     assert with_demo.delivered_bytes.baseline == plain.delivered_bytes.baseline
     assert with_demo.delivered_bytes.replanned == plain.delivered_bytes.replanned
     assert with_demo.station_conflict_seconds.replanned == 0
+    added = [
+        item
+        for item in apply_wakes(
+            built,
+            baseline_bookings(built),
+            helios_wakes(),
+            SEED,
+        )[0]
+        if item.change == "added"
+    ]
+    assert len(added) == 1
+    assert added[0].station_id == "demo-dish"

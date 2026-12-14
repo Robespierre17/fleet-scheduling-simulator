@@ -32,6 +32,15 @@ AWS_LEAD_S = 1 * 3600.0
 PLAN_LEAD_S = 0.0
 EXTERNAL_LEAD_S = 0.0
 
+# Contract billing minimum. Not sire's 120 s rule for counting a second invoice.
+BILLING_MINIMUM_S = 60.0
+
+# Repoint margin when a handover is shortened. Inside the 30-60 s class.
+HANDOVER_GUARD_S = 45.0
+
+# How many of the earliest requested shortens the provider declines.
+PROVIDER_DECLINED_TRIMS = 1
+
 # A handover remnant shorter than this is dropped. Acquisition would use it up.
 REMAINDER_MIN_S = 60.0
 
@@ -105,7 +114,8 @@ def assumption_lines() -> list[str]:
             "A second collect in the same orbit is not scheduled. No battery, thermal, "
             "or transmitter-current samples are invented. S-band does not touch the recorder. "
             f"Future payload delivery is {NOMINAL_PLAYBACK_FRACTION:.0%} of the information "
-            "rate over the window that is actually scheduled."
+            "rate over the window that is actually scheduled. CCSDS framing overhead is "
+            "folded into that fraction, not applied again."
         ),
         (
             "The site mask is gsda's site table, 5 deg, strict. A pass under the mask is "
@@ -129,36 +139,54 @@ def assumption_lines() -> list[str]:
             "Prices are fictional, in a commercial LEO range, and are not a KSAT or AWS "
             f"quote. KSAT X-band is ${KSAT_X_USD_PER_MIN:.0f} per minute, KSAT S-band is "
             f"${KSAT_S_USD_PER_MIN:.0f} per minute, AWS X-band is ${AWS_X_USD_PER_MIN:.0f} "
-            f"per minute. The minimum charge is {MIN_BOOKING_DURATION_S / 60:.0f} minutes. "
+            f"per minute. The billing minimum is {BILLING_MINIMUM_S / 60:.0f} minute, "
+            "separate from the booking minimum above. "
             "A contact that was attempted is billed, including a failed pass. "
             "failed_to_schedule is not billed. A cancellation outside the lead time is "
-            "not billed. A shortened booking is billed on the time that remains."
+            "not billed. A shortened booking is refunded pro rata on the minutes given "
+            "back. Many providers bill the reserved minutes anyway, so that trim line "
+            "is a saving only when the provider agrees."
         ),
         (
-            "An unresolved station conflict delivers the higher-elevation spacecraft only. "
-            "The other gets nothing. That is sire's storage-stress rule for an open "
-            "antenna conflict. A same-spacecraft X-band overlap, under the steered beam, "
-            "keeps the faster side and withholds the overlap on the slower side. "
+            "An unresolved station conflict keeps the higher-elevation spacecraft for the "
+            "whole pass. The other keeps the seconds that do not overlap. sire's "
+            "storage-stress rule drops the whole lower pass; that rule is a fill check, "
+            "and it is not this delivery model. A same-spacecraft X-band overlap, under "
+            "the steered beam, keeps the faster side and withholds the overlap on the "
+            "slower side. "
             f"The replan moves the lower spacecraft to a free sibling dish when "
             f"{SETUP_SECONDS / 60:.0f} min of setup and {TEARDOWN_SECONDS / 60:.0f} min of "
-            "teardown are clear on that dish. The same AOS and LOS are used: visibility "
-            "belongs to the site. It shortens the slower side of a handover when the "
-            f"lead time allows. A remainder under {REMAINDER_MIN_S:.0f} s is dropped."
+            "teardown are clear for both the moved pass and the neighbours already on "
+            "that dish. The same AOS and LOS are used: visibility belongs to the site. "
+            f"A shorten leaves a {HANDOVER_GUARD_S:.0f} s repoint gap, inside the "
+            "30-60 s class. "
+            f"A remainder under {REMAINDER_MIN_S:.0f} s is dropped. The provider must "
+            f"accept a move or a shorten. This run declines the earliest "
+            f"{PROVIDER_DECLINED_TRIMS} shorten and accepts the rest. A real network "
+            "can refuse any of them."
         ),
         (
-            "The as-flown queue dumps the oldest data first. There is no playback log in "
-            "the file, so that order is a model of what Helios flew. After the frame-sync "
-            f"review, a new list can be on board {PLAYBACK_UPLINK_ORBITS:.0f} orbit later. "
-            "It dumps higher customer value first, then least slack, then oldest. "
+            "There is no playback log in the file. Oldest-first is a reference queue, "
+            "not a claim about the list Helios flew. The scheduling comparison plays "
+            "both plans value-first, so a latency change is the bookings, not the queue. "
+            "The playback-policy comparison is the booked plan only. Value-first after "
+            f"the frame-sync review can be on board {PLAYBACK_UPLINK_ORBITS:.0f} orbit "
+            "later. That list is a counterfactual: it re-labels products inside passes "
+            "the file already shows as completed, and it does not change their byte "
+            "counts. It dumps higher customer value first, then least slack, then oldest. "
             "The prior-orbit backlog is the 45% initial fill at value "
             f"{PRIOR_VALUE:.0f}. It is in the recorder and out of the customer latency "
-            "figure. Customer latency runs from the end of the collect to the LOS that "
-            "finishes the product. Completed contacts keep the byte counts in the file "
-            "when the booking was not moved or shortened."
+            "figure. Latency runs from the end of the collect to the LOS that finishes "
+            "the product. Unweighted latency weights bytes, not customer value."
         ),
         (
-            f"Customers rotate with the orbit index: {customers}. "
-            "No random draw. The seed breaks exact ties only."
+            "Customers and their deadlines are synthetic. They rotate with the orbit "
+            f"index: {customers}. No random draw. The seed breaks exact ties only. "
+            "A provider on an avoid list loses a tie against an equal window. This week "
+            "the KSAT window is already longer, so no avoid list is applied. "
+            "The recorder does not bind this week: the peak stays near half of "
+            f"{SSR_CAPACITY_BYTES / 1e9:.0f} GB, and free space at that peak is not a "
+            "scheduling result."
         ),
         (
             "One-shot playback does not restore bytes already missing. The Svalbard "

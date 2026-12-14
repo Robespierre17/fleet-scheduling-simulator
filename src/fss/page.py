@@ -7,7 +7,7 @@ from datetime import datetime
 from html import escape
 
 from fss.formatutil import gb, hours, minutes_label, money, percent
-from fss.models import Focus, FocusBar, Report
+from fss.models import AblationCell, CustomerRow, Focus, FocusBar, Report
 
 _CSS = """
 :root { color-scheme: light; }
@@ -41,7 +41,11 @@ article h3 { margin: 0 0 0.35rem; font-size: 1.02rem; }
 .changes { list-style: none; margin: 0; padding: 0; }
 .changes li { padding: 0.35rem 0; border-top: 1px solid #e2dcd0; font-size: 0.9rem; }
 .rec { list-style: none; margin: 0; padding: 0; }
-.rec li { padding: 0.4rem 0; border-top: 1px solid #e2dcd0; font-size: 0.9rem; }
+.rec li, .ablation li, .cust { padding: 0.4rem 0; border-top: 1px solid #e2dcd0; font-size: 0.9rem; }
+.cust { background: #fffdf8; border: 1px solid #e2dcd0; border-radius: 8px; padding: 0.55rem 0.7rem; margin: 0.4rem 0; }
+.cust b { display: block; }
+.cust span { display: block; color: #5c564c; font-size: 0.82rem; }
+.ablation { list-style: none; margin: 0; padding: 0; }
 footer { color: #5c564c; font-size: 0.82rem; }
 footer li { margin: 0.35rem 0; }
 """
@@ -63,6 +67,9 @@ def render_page(report: Report) -> str:
         [
             _header(report, title),
             _tiles(report),
+            _costs(report),
+            _ablation(report),
+            _customers(report),
             _notes(report),
             _focus(report.focus),
             _days(report),
@@ -97,32 +104,41 @@ def _header(report: Report, title: str) -> str:
         "<header>"
         '<p class="kicker">Helios Imaging</p>'
         f"<h1>{escape(title)}</h1>"
-        f'<p class="dek">{escape(span)}, UTC. Booked week against the plan after the '
-        "frame-sync review and the Tuesday ops review.</p>"
+        f'<p class="dek">{escape(span)}, UTC. Tiles are the scheduling delta: both plans '
+        "play value-first. Oldest-first is the ablation, not the headline.</p>"
         "</header>"
     )
+
+
+def _signed_gb(nbytes: float) -> str:
+    if nbytes > 0:
+        return f"+{gb(nbytes)}"
+    return gb(nbytes)
 
 
 def _tiles(report: Report) -> str:
     delivered = report.delivered_bytes
     latency = report.latency_seconds
-    cost = report.cost_usd
     conflict = report.station_conflict_seconds
     deadline = report.deadline_fraction
-    free = report.recorder_free_bytes
     gained = delivered.replanned - delivered.baseline
+    plain = report.unweighted_latency_seconds
     tiles = [
         (
-            f"+{gb(gained)}",
-            f"payload delivered, from {gb(delivered.baseline)}",
+            _signed_gb(gained),
+            f"net; one pass +{gb(report.rescued_pass_bytes)}, gaps {gb(report.shorten_bytes)}",
         ),
         (
             hours(latency.replanned),
-            f"customer latency, from {hours(latency.baseline)}",
+            f"value-weighted latency, from {hours(latency.baseline)}",
         ),
         (
-            money(cost.baseline - cost.replanned),
-            "booking cost saved",
+            hours(plain.replanned),
+            f"unweighted latency, from {hours(plain.baseline)}",
+        ),
+        (
+            money(report.cost_cancelled_usd),
+            "cancelled bookings, not trims",
         ),
         (
             minutes_label(conflict.replanned),
@@ -130,11 +146,7 @@ def _tiles(report: Report) -> str:
         ),
         (
             percent(deadline.replanned),
-            f"on-time customer bytes, from {percent(deadline.baseline)}",
-        ),
-        (
-            gb(free.replanned),
-            "recorder free at the peak",
+            f"on-time bytes, from {percent(deadline.baseline)}",
         ),
     ]
     cells = "".join(
@@ -142,6 +154,85 @@ def _tiles(report: Report) -> str:
         for value, label in tiles
     )
     return f'<section class="tiles">{cells}</section>'
+
+
+def _costs(report: Report) -> str:
+    return (
+        '<p class="note">Trim refunds, pro rata, '
+        f"{escape(money(report.cost_trimmed_usd))}. "
+        "Many providers bill the reserved minutes, so that line is only a saving "
+        "when they agree. Playback policy, same booked plan: value-weighted latency "
+        f"{escape(hours(report.playback_latency_seconds.baseline))} to "
+        f"{escape(hours(report.playback_latency_seconds.replanned))}, "
+        f"unweighted {escape(hours(report.playback_unweighted_latency_seconds.baseline))} to "
+        f"{escape(hours(report.playback_unweighted_latency_seconds.replanned))}, "
+        f"on time {escape(percent(report.playback_deadline_fraction.baseline))} to "
+        f"{escape(percent(report.playback_deadline_fraction.replanned))}. "
+        "Bytes left on board "
+        f"{escape(gb(report.playback_left_on_board_bytes.baseline))} either way.</p>"
+    )
+
+
+def _ablation(report: Report) -> str:
+    items = "".join(_ablation_row(cell) for cell in report.ablation)
+    return (
+        "<h2>Ablation</h2>"
+        '<p class="note">Booked or replanned, oldest-first or value-first. '
+        "Delivered gigabytes do not move with the queue. Latency does.</p>"
+        f'<ul class="ablation">{items}</ul>'
+    )
+
+
+def _ablation_row(cell: AblationCell) -> str:
+    plan = "Booked" if cell.plan == "baseline" else "Replanned"
+    queue = "oldest-first" if cell.playback == "fifo" else "value-first"
+    text = (
+        f"{hours(cell.latency_seconds)} value-weighted, "
+        f"{hours(cell.unweighted_latency_seconds)} unweighted, "
+        f"{percent(cell.deadline_fraction)} on time, "
+        f"{gb(cell.delivered_bytes)} down"
+    )
+    return f"<li><b>{escape(plan)}, {escape(queue)}</b><span>{escape(text)}</span></li>"
+
+
+def _customers(report: Report) -> str:
+    cards = "".join(_customer(row) for row in report.customers)
+    return (
+        "<h2>Customers</h2>"
+        '<p class="note">Synthetic. They rotate with the orbit index. '
+        "Oldest-first and value-first are the booked plan. "
+        "Replanned is value-first on the new bookings.</p>"
+        f"{cards}"
+    )
+
+
+def _customer(row: CustomerRow) -> str:
+    def line(label: str, delivered: float, on_time: float, left: float) -> str:
+        return f"{label}: {gb(delivered)} down, {percent(on_time)} on time, {gb(left)} still aboard"
+
+    body = " ".join(
+        [
+            line(
+                "Oldest-first",
+                row.fifo_delivered_bytes,
+                row.fifo_on_time,
+                row.fifo_undelivered_bytes,
+            ),
+            line(
+                "Value-first",
+                row.priority_delivered_bytes,
+                row.priority_on_time,
+                row.priority_undelivered_bytes,
+            ),
+            line(
+                "Replanned",
+                row.replanned_delivered_bytes,
+                row.replanned_on_time,
+                row.replanned_undelivered_bytes,
+            ),
+        ]
+    )
+    return f'<div class="cust"><b>{escape(row.name)}</b><span>{escape(body)}</span></div>'
 
 
 def _notes(report: Report) -> str:

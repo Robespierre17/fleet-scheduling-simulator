@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import datetime, timedelta
+from typing import Literal
 
 from gsda.models import CanonicalDataset
 from sire.assumptions import period_seconds
@@ -11,18 +12,28 @@ from sire.formatutil import day_label, gb, minutes_label, stamp_short
 from sire.load import load_timeline
 from sire.replay import build_replay
 
-from fss.assumptions import PLAYBACK_UPLINK_ORBITS, SEED, assumption_lines
+from fss.assumptions import (
+    CUSTOMERS,
+    PLAYBACK_UPLINK_ORBITS,
+    PROVIDER_DECLINED_TRIMS,
+    SEED,
+    assumption_lines,
+)
 from fss.engine import (
     baseline_bookings,
+    dump_size,
     handover_overlap_seconds,
     invoice_usd,
     replan,
+    savings_breakdown,
     signature,
     station_conflict_seconds,
 )
 from fss.external import ExternalMember
 from fss.models import (
+    AblationCell,
     ChangeRow,
+    CustomerRow,
     DayRow,
     Delta,
     Focus,
@@ -48,34 +59,38 @@ class Wake:
     playback: str
     adjust_bookings: bool
     avoid_providers: tuple[str, ...] = ()
+    decline_earliest_trims: int = 0
 
 
-def helios_wakes() -> tuple[Wake, ...]:
-    """Frame-sync review, then the Tuesday mission-ops review."""
+def helios_wakes(ops_at: datetime | None = None) -> tuple[Wake, ...]:
+    """Frame-sync review, then the booking review. ``ops_at`` replaces Tuesday noon."""
+    review_at = ops_at or datetime.fromisoformat("2027-01-19T12:00:00+00:00")
     return (
         Wake(
             id="tr4-framesync",
             at=datetime.fromisoformat("2027-01-18T18:40:00+00:00"),
             summary=(
                 "Second frame-sync hole closes on Troll TR-4. The missing bytes are "
-                "not replayed. One orbit later the playback list becomes customer value first."
+                "not replayed. One orbit later a value-first list can be on board. "
+                "That list is a counterfactual: it re-labels products inside passes "
+                "the file already shows as completed, and the byte counts stay the file's."
             ),
             playback="priority",
             adjust_bookings=False,
         ),
         Wake(
             id="ops-review",
-            at=datetime.fromisoformat("2027-01-19T12:00:00+00:00"),
+            at=review_at,
             summary=(
-                "Mission-ops review of the open week. One commercial booking per pass, "
-                "the Troll conflict moves onto the free dish, and handovers are shortened "
-                "where the lead time allows. AWS is dropped where KSAT already covers the "
-                "pass: the earlier no-carrier contact was a mission profile, and the KSAT "
-                "window is longer."
+                "Booking review. One commercial booking per pass, the Troll conflict "
+                "moves onto the free dish when the lead time allows, and handovers are "
+                "shortened with a repoint gap. The provider must accept each change. "
+                "The earliest shorten is declined. AWS is dropped where the KSAT window "
+                "is longer. The earlier no-carrier pass is context, not a second rule."
             ),
             playback="priority",
             adjust_bookings=True,
-            avoid_providers=("aws-ground-station",),
+            decline_earliest_trims=PROVIDER_DECLINED_TRIMS,
         ),
     )
 
@@ -94,15 +109,22 @@ def run_helios(
     baseline = baseline_bookings(world)
     replanned, wake_rows = apply_wakes(world, baseline, chosen, seed)
     priority_after = _priority_after(chosen)
-    base_play = simulate(world, baseline, seed=seed, priority_after=None)
-    next_play = simulate(world, replanned, seed=seed, priority_after=priority_after)
+    plays = {
+        ("baseline", "fifo"): simulate(world, baseline, seed=seed, priority_after=None),
+        ("baseline", "priority"): simulate(
+            world, baseline, seed=seed, priority_after=priority_after
+        ),
+        ("replanned", "fifo"): simulate(world, replanned, seed=seed, priority_after=None),
+        ("replanned", "priority"): simulate(
+            world, replanned, seed=seed, priority_after=priority_after
+        ),
+    }
     replay = build_replay(source)
     return _report(
         world,
         baseline,
         replanned,
-        base_play,
-        next_play,
+        plays,
         wake_rows,
         seed=seed,
         lede=replay.findings[0].text,
@@ -126,7 +148,14 @@ def apply_wakes(
         avoid.update(wake.avoid_providers)
         before = [item.clone() for item in current]
         if wake.adjust_bookings:
-            current = replan(world, current, wake.at, seed=seed, avoid=avoid)
+            current = replan(
+                world,
+                current,
+                wake.at,
+                seed=seed,
+                avoid=avoid,
+                decline_earliest_trims=wake.decline_earliest_trims,
+            )
         rows.append(
             WakeRow(
                 id=wake.id,
@@ -161,8 +190,7 @@ def _report(
     world: World,
     baseline: list[Booking],
     replanned: list[Booking],
-    base_play: PlayResult,
-    next_play: PlayResult,
+    plays: dict[tuple[str, str], PlayResult],
     wakes: list[WakeRow],
     *,
     seed: int,
@@ -171,8 +199,11 @@ def _report(
     accounted: float,
     external_passes: int,
 ) -> Report:
-    base_days = _days(base_play)
-    next_days = _days(next_play)
+    booked = plays[("baseline", "priority")]
+    planned = plays[("replanned", "priority")]
+    booked_fifo = plays[("baseline", "fifo")]
+    base_days = _days(booked)
+    next_days = _days(planned)
     labels = {station.id: station.label for station in world.stations}
     changes = _changes(replanned, labels)
     notes = _notes(
@@ -183,10 +214,12 @@ def _report(
         lede,
         unrecovered,
     )
-    recorders = _recorders(base_play, next_play)
+    recorders = _recorders(booked, planned)
     margin = _margin_note(recorders)
     if margin:
         notes.append(margin)
+    cancelled, trimmed = savings_breakdown(baseline, replanned)
+    rescued, shorten = _byte_split(baseline, replanned, seed)
     focus = _focus(baseline, replanned, labels)
     days = _day_rows(world, base_days, next_days)
     return Report(
@@ -194,16 +227,36 @@ def _report(
         seed=seed,
         start=world.start,
         stop=world.stop,
-        delivered_bytes=Delta(baseline=base_play.dumped_bytes, replanned=next_play.dumped_bytes),
+        delivered_bytes=Delta(baseline=booked.dumped_bytes, replanned=planned.dumped_bytes),
         latency_seconds=Delta(
-            baseline=base_play.customer_latency_s(world.stop),
-            replanned=next_play.customer_latency_s(world.stop),
+            baseline=booked.customer_latency_s(world.stop),
+            replanned=planned.customer_latency_s(world.stop),
+        ),
+        unweighted_latency_seconds=Delta(
+            baseline=booked.unweighted_latency_s(world.stop),
+            replanned=planned.unweighted_latency_s(world.stop),
         ),
         deadline_fraction=Delta(
-            baseline=base_play.deadline_fraction(),
-            replanned=next_play.deadline_fraction(),
+            baseline=booked.deadline_fraction(),
+            replanned=planned.deadline_fraction(),
+        ),
+        playback_latency_seconds=Delta(
+            baseline=booked_fifo.customer_latency_s(world.stop),
+            replanned=booked.customer_latency_s(world.stop),
+        ),
+        playback_unweighted_latency_seconds=Delta(
+            baseline=booked_fifo.unweighted_latency_s(world.stop),
+            replanned=booked.unweighted_latency_s(world.stop),
+        ),
+        playback_deadline_fraction=Delta(
+            baseline=booked_fifo.deadline_fraction(),
+            replanned=booked.deadline_fraction(),
         ),
         cost_usd=Delta(baseline=_cost(baseline), replanned=_cost(replanned)),
+        cost_cancelled_usd=cancelled,
+        cost_trimmed_usd=trimmed,
+        rescued_pass_bytes=rescued,
+        shorten_bytes=shorten,
         station_conflict_seconds=Delta(
             baseline=station_conflict_seconds(baseline),
             replanned=station_conflict_seconds(replanned),
@@ -213,13 +266,23 @@ def _report(
             replanned=handover_overlap_seconds(replanned),
         ),
         recorder_free_bytes=Delta(
-            baseline=_free(base_play),
-            replanned=_free(next_play),
+            baseline=_free(booked),
+            replanned=_free(planned),
+        ),
+        left_on_board_bytes=Delta(
+            baseline=booked.end_fill_bytes(),
+            replanned=planned.end_fill_bytes(),
+        ),
+        playback_left_on_board_bytes=Delta(
+            baseline=booked_fifo.end_fill_bytes(),
+            replanned=booked.end_fill_bytes(),
         ),
         unrecovered_bytes=unrecovered,
         accounted_loss_bytes=accounted,
         external_passes=external_passes,
         notes=notes,
+        ablation=_ablation(plays, world.stop),
+        customers=_customers(plays),
         changes=changes,
         wakes=wakes,
         days=days,
@@ -228,6 +291,25 @@ def _report(
         recorders=recorders,
         assumptions=assumption_lines(),
     )
+
+
+def _byte_split(
+    baseline: list[Booking], replanned: list[Booking], seed: int
+) -> tuple[float, float]:
+    """Bytes gained by moves, and bytes given up by shortens, versus the booked plan."""
+    before = {item.contact_id: item for item in baseline}
+    rescued = 0.0
+    shorten = 0.0
+    for item in replanned:
+        prior = before.get(item.contact_id)
+        if prior is None:
+            continue
+        delta = dump_size(item, replanned, seed) - dump_size(prior, baseline, seed)
+        if delta > 0:
+            rescued += delta
+        elif delta < 0:
+            shorten += -delta
+    return rescued, shorten
 
 
 def _cost(bookings: list[Booking]) -> float:
@@ -342,6 +424,16 @@ def _changes(bookings: list[Booking], labels: dict[str, str]) -> list[ChangeRow]
             )
         elif booking.change == "trimmed":
             trimmed += 1
+        elif booking.change == "declined":
+            rows.append(
+                ChangeRow(
+                    kind="declined",
+                    text=(
+                        f"{booking.satellite_name} {stamp_short(booking.aos)} "
+                        f"{booking.station_label}. {booking.reason}."
+                    ),
+                )
+            )
         elif booking.change == "added":
             rows.append(
                 ChangeRow(
@@ -371,7 +463,9 @@ def _notes(
     after = station_conflict_seconds(replanned)
     notes.append(
         f"Station conflict {minutes_label(before)} on the booked plan, "
-        f"{minutes_label(after)} after the review."
+        f"{minutes_label(after)} after the review. "
+        "The booked plan keeps the lower spacecraft for the seconds that do not overlap. "
+        "One rescued pass is the move onto the free dish."
     )
     hand_before = handover_overlap_seconds(baseline)
     hand_after = handover_overlap_seconds(replanned)
@@ -471,19 +565,71 @@ def _focus(
 
 
 def _margin_note(rows: list[RecorderRow]) -> str:
-    """Say when the rescued downlink misses the tightest point on the recorder."""
+    """The recorder is context this week. It is not a scheduling result."""
     if not rows:
         return ""
-    tight = min(rows, key=lambda row: row.capacity_bytes - row.baseline_peak)
-    base_free = tight.capacity_bytes - tight.baseline_peak
-    next_free = tight.capacity_bytes - tight.replanned_peak
-    end_delta = sum(row.baseline_end - row.replanned_end for row in rows)
-    if abs(base_free - next_free) < 1_000_000:
-        return (
-            f"The tightest recorder margin stays {gb(base_free)} on {tight.name}. "
-            f"The rescued downlink is after that peak, so the fleet ends {gb(end_delta)} emptier."
+    peak = max(row.baseline_peak / row.capacity_bytes for row in rows)
+    return (
+        f"The recorder does not bind this week. The higher peak is {peak:.0%} of capacity. "
+        "Free space at that peak is not a scheduling delta."
+    )
+
+
+def _ablation(plays: dict[tuple[str, str], PlayResult], stop: datetime) -> list[AblationCell]:
+    order: tuple[tuple[PlanName, Literal["fifo", "priority"]], ...] = (
+        ("baseline", "fifo"),
+        ("baseline", "priority"),
+        ("replanned", "fifo"),
+        ("replanned", "priority"),
+    )
+    cells: list[AblationCell] = []
+    for plan, playback in order:
+        play = plays[(plan, playback)]
+        cells.append(
+            AblationCell(
+                plan=plan,
+                playback=playback,
+                delivered_bytes=play.dumped_bytes,
+                latency_seconds=play.customer_latency_s(stop),
+                unweighted_latency_seconds=play.unweighted_latency_s(stop),
+                deadline_fraction=play.deadline_fraction(),
+            )
         )
-    return f"Tightest free space moves from {gb(base_free)} to {gb(next_free)} on {tight.name}."
+    return cells
+
+
+def _customers(plays: dict[tuple[str, str], PlayResult]) -> list[CustomerRow]:
+    fifo = plays[("baseline", "fifo")].customer_bytes()
+    priority = plays[("baseline", "priority")].customer_bytes()
+    replanned = plays[("replanned", "priority")].customer_bytes()
+    rows: list[CustomerRow] = []
+    for customer in CUSTOMERS:
+        empty = (0.0, 0.0, 0.0)
+        first = fifo.get(customer.id, empty)
+        second = priority.get(customer.id, empty)
+        third = replanned.get(customer.id, empty)
+        rows.append(
+            CustomerRow(
+                customer_id=customer.id,
+                name=customer.name,
+                fifo_delivered_bytes=first[0],
+                priority_delivered_bytes=second[0],
+                replanned_delivered_bytes=third[0],
+                fifo_on_time=_fraction(first[1], first[0] + first[2]),
+                priority_on_time=_fraction(second[1], second[0] + second[2]),
+                replanned_on_time=_fraction(third[1], third[0] + third[2]),
+                fifo_undelivered_bytes=first[2],
+                priority_undelivered_bytes=second[2],
+                replanned_undelivered_bytes=third[2],
+            )
+        )
+    return rows
+
+
+def _fraction(part: float, whole: float) -> float:
+    if whole <= 0:
+        return 1.0
+    return part / whole
 
 
 def _recorders(baseline: PlayResult, replanned: PlayResult) -> list[RecorderRow]:

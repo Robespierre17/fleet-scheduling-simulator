@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from datetime import timedelta
 
-from fss.assumptions import KSAT_X_USD_PER_MIN, SEED, tie_rank
+from fss.assumptions import BILLING_MINIMUM_S, HANDOVER_GUARD_S, KSAT_X_USD_PER_MIN, SEED, tie_rank
 from fss.engine import (
     dump_size,
     frozen,
@@ -120,7 +120,7 @@ def test_handover_shortens_the_slower_side() -> None:
     result = replan(plan, [fast, slow], START, seed=SEED)
     trimmed = next(item for item in result if item.contact_id == "slow")
     assert trimmed.change == "trimmed"
-    assert trimmed.aos == fast.los
+    assert trimmed.aos == fast.los + timedelta(seconds=HANDOVER_GUARD_S)
     assert dump_size(trimmed, result, SEED) > 0
 
 
@@ -196,17 +196,11 @@ def test_pinned_row_survives_the_mask() -> None:
     assert result[0].status == "booked"
 
 
-def test_invoice_uses_the_minimum_and_ignores_a_cancellation() -> None:
+def test_invoice_uses_the_billing_minimum_and_ignores_a_cancellation() -> None:
     short = booking("short", aos=START, los=START + timedelta(seconds=30), rate_bps=320_000_000)
-    assert invoice_usd(short) == pytest_minutes() * KSAT_X_USD_PER_MIN
+    assert invoice_usd(short) == (BILLING_MINIMUM_S / 60.0) * KSAT_X_USD_PER_MIN
     short.status = "cancelled"
     assert invoice_usd(short) == 0
-
-
-def pytest_minutes() -> float:
-    from fss.assumptions import MIN_BOOKING_DURATION_S
-
-    return MIN_BOOKING_DURATION_S / 60.0
 
 
 def test_replan_is_idempotent() -> None:
@@ -226,7 +220,7 @@ def test_replan_is_idempotent() -> None:
     assert [signature(item) for item in once] == [signature(item) for item in twice]
 
 
-def test_station_loser_delivers_nothing() -> None:
+def test_station_loser_keeps_the_non_overlapping_tail() -> None:
     shared = START + timedelta(days=1)
     high = booking(
         "high",
@@ -241,8 +235,111 @@ def test_station_loser_delivers_nothing() -> None:
         los=shared + timedelta(minutes=11),
         elevation_deg=20,
     )
-    assert dump_size(low, [high, low], SEED) == 0
-    assert dump_size(high, [high, low], SEED) > 0
+    rate = 150_000_000.0
+    tail = 0.9 * rate * 60.0 / 8.0
+    whole = 0.9 * rate * 600.0 / 8.0
+    assert dump_size(low, [high, low], SEED) == tail
+    assert dump_size(high, [high, low], SEED) == whole
+
+
+def test_a_close_neighbour_blocks_the_sibling() -> None:
+    shared = START + timedelta(days=1)
+    high = booking(
+        "high",
+        satellite_id="norad:99902",
+        aos=shared,
+        los=shared + timedelta(minutes=10),
+        elevation_deg=80,
+    )
+    low = booking(
+        "low",
+        aos=shared,
+        los=shared + timedelta(minutes=10),
+        elevation_deg=20,
+    )
+    neighbour = booking(
+        "neighbour",
+        satellite_id="norad:99902",
+        station_id="tr-4",
+        station_label="Troll TR-4",
+        aos=shared + timedelta(minutes=12),
+        los=shared + timedelta(minutes=22),
+        elevation_deg=40,
+    )
+    plan = world((station("tr-3", label="Troll TR-3"), station("tr-4", label="Troll TR-4")))
+    result = replan(plan, [high, low, neighbour], START, seed=SEED)
+    moved = next(item for item in result if item.contact_id == "low")
+    assert moved.status == "cancelled"
+    assert moved.station_id == "tr-3"
+
+
+def test_avoid_list_changes_an_equal_window() -> None:
+    shared = START + timedelta(days=2)
+    ksat_rank = tie_rank(SEED, "ksat-eq")
+    aws_id = "aws-eq"
+    for suffix in range(40):
+        candidate = f"aws-eq-{suffix}"
+        if tie_rank(SEED, candidate) < ksat_rank:
+            aws_id = candidate
+            break
+    assert tie_rank(SEED, aws_id) < ksat_rank
+    ksat = booking("ksat-eq", aos=shared, los=shared + timedelta(minutes=10), elevation_deg=40)
+    aws = booking(
+        aws_id,
+        group_id="ksat-eq",
+        provider="aws-ground-station",
+        network="aws-ground-station",
+        station_id="aws-1",
+        aos=shared,
+        los=shared + timedelta(minutes=10),
+        elevation_deg=40,
+    )
+    plan = world((station("tr-3"), station("aws-1", network="aws-ground-station", site_id="puq")))
+    avoided = replan(plan, [ksat, aws], START, seed=SEED, avoid={"aws-ground-station"})
+    plain = replan(plan, [ksat.clone(), aws.clone()], START, seed=SEED, avoid=set())
+    kept = {item.contact_id: item.status for item in avoided}
+    other = {item.contact_id: item.status for item in plain}
+    assert kept["ksat-eq"] == "booked"
+    assert kept[aws_id] == "cancelled"
+    assert other[aws_id] == "booked"
+    assert other["ksat-eq"] == "cancelled"
+
+
+def test_provider_declines_the_earliest_shorten() -> None:
+    first = START + timedelta(days=1)
+    second = START + timedelta(days=1, hours=4)
+    rows = [
+        booking("fast-1", aos=first, los=first + timedelta(minutes=8), rate_bps=320_000_000),
+        booking(
+            "slow-1",
+            station_id="puq",
+            site_id="punta-arenas",
+            aos=first + timedelta(minutes=6),
+            los=first + timedelta(minutes=16),
+            rate_bps=150_000_000,
+        ),
+        booking(
+            "fast-2",
+            aos=second,
+            los=second + timedelta(minutes=8),
+            rate_bps=320_000_000,
+        ),
+        booking(
+            "slow-2",
+            station_id="puq",
+            site_id="punta-arenas",
+            aos=second + timedelta(minutes=6),
+            los=second + timedelta(minutes=16),
+            rate_bps=150_000_000,
+        ),
+    ]
+    plan = world((station("tr-3"), station("puq", site_id="punta-arenas")))
+    once = replan(plan, rows, START, seed=SEED, decline_earliest_trims=1)
+    by_id = {item.contact_id: item for item in once}
+    assert by_id["slow-1"].change == "declined"
+    assert by_id["slow-2"].change == "trimmed"
+    twice = replan(plan, once, START, seed=SEED, decline_earliest_trims=1)
+    assert [signature(item) for item in once] == [signature(item) for item in twice]
 
 
 def test_duplicate_future_pass_is_downlinked_once() -> None:
