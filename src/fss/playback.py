@@ -103,6 +103,50 @@ class PlayResult:
             return 1.0
         return num / den
 
+    def unweighted_latency_s(self, stop: datetime) -> float:
+        """Byte-weighted seconds. Customer value does not enter."""
+        num = 0.0
+        den = 0.0
+        for sat in self.satellites:
+            for segment in sat.segments:
+                if segment.customer_id == PRIOR_CUSTOMER_ID or segment.nbytes <= 0:
+                    continue
+                end = segment.delivered_at if _done(segment) else stop
+                if end is None:
+                    end = stop
+                latency = max(0.0, (end - segment.created).total_seconds())
+                num += segment.nbytes * latency
+                den += segment.nbytes
+        if den <= 0:
+            return 0.0
+        return num / den
+
+    def customer_bytes(self) -> dict[str, tuple[float, float, float]]:
+        """Customer id to delivered bytes, on-time bytes, and bytes still aboard."""
+        totals: dict[str, list[float]] = {}
+        for sat in self.satellites:
+            for segment in sat.segments:
+                if segment.customer_id == PRIOR_CUSTOMER_ID or segment.nbytes <= 0:
+                    continue
+                delivered = max(0.0, segment.nbytes - segment.remaining)
+                undelivered = max(0.0, segment.remaining)
+                on_time = 0.0
+                if (
+                    _done(segment)
+                    and segment.delivered_at is not None
+                    and segment.delivered_at <= segment.deadline
+                ):
+                    on_time = segment.nbytes
+                bucket = totals.setdefault(segment.customer_id, [0.0, 0.0, 0.0])
+                bucket[0] += delivered
+                bucket[1] += on_time
+                bucket[2] += undelivered
+        return {key: (value[0], value[1], value[2]) for key, value in totals.items()}
+
+    def end_fill_bytes(self) -> float:
+        """Bytes still in the recorders at the end of the week."""
+        return sum(item.end_bytes for item in self.satellites)
+
 
 def simulate(
     world: World,

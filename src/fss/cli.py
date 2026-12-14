@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from datetime import UTC, datetime
 from importlib.metadata import version
 from pathlib import Path
 from typing import NoReturn
@@ -14,7 +15,7 @@ from fss.assumptions import assumption_lines
 from fss.formatutil import gb, hours, minutes_label, money, percent
 from fss.models import Report, dump_report
 from fss.page import render_page
-from fss.scenario import run_helios
+from fss.scenario import Wake, helios_wakes, run_helios
 
 app = typer.Typer(
     add_completion=False,
@@ -47,9 +48,14 @@ def summary_command(
     source: Path | None = typer.Argument(
         None, help="Canonical timeline JSON. Defaults to the Helios week vendored in sire."
     ),
+    wake: str | None = typer.Option(
+        None,
+        "--wake",
+        help="ISO-8601 time that replaces the Tuesday booking review.",
+    ),
 ) -> None:
     """Print baseline against the replanned week."""
-    report = _load(source)
+    report = _load(source, wake)
     _print(report)
 
 
@@ -60,9 +66,14 @@ def plan_command(
     ),
     html: Path | None = typer.Option(None, "--html", help="Write the self-contained plan page."),
     json_out: Path | None = typer.Option(None, "--json", help="Write the plan report as JSON."),
+    wake: str | None = typer.Option(
+        None,
+        "--wake",
+        help="ISO-8601 time that replaces the Tuesday booking review.",
+    ),
 ) -> None:
     """Write the comparison page and the headline deltas."""
-    report = _load(source)
+    report = _load(source, wake)
     if html is not None:
         html.write_text(render_page(report), encoding="utf-8")
         typer.echo(f"wrote {html}")
@@ -83,21 +94,27 @@ def assumptions_command() -> None:
 def _print(report: Report) -> None:
     delivered = report.delivered_bytes
     latency = report.latency_seconds
-    cost = report.cost_usd
+    plain = report.unweighted_latency_seconds
     conflict = report.station_conflict_seconds
     deadline = report.deadline_fraction
-    free = report.recorder_free_bytes
-    typer.echo(f"Payload delivered     {gb(delivered.baseline)} -> {gb(delivered.replanned)}")
-    typer.echo(f"Customer latency      {hours(latency.baseline)} -> {hours(latency.replanned)}")
+    play = report.playback_latency_seconds
+    typer.echo("Scheduling, both value-first")
+    typer.echo(f"  Payload delivered   {gb(delivered.baseline)} -> {gb(delivered.replanned)}")
+    typer.echo(f"  Value-weighted      {hours(latency.baseline)} -> {hours(latency.replanned)}")
+    typer.echo(f"  Unweighted          {hours(plain.baseline)} -> {hours(plain.replanned)}")
     typer.echo(
-        f"Deadline hit          {percent(deadline.baseline)} -> {percent(deadline.replanned)}"
+        f"  On time             {percent(deadline.baseline)} -> {percent(deadline.replanned)}"
     )
-    typer.echo(f"Booking cost saved    {money(cost.baseline - cost.replanned)}")
+    typer.echo(f"  Cancelled bookings  {money(report.cost_cancelled_usd)}")
+    typer.echo(f"  Trim refunds        {money(report.cost_trimmed_usd)}")
     typer.echo(
-        "Station conflict      "
+        "  Station conflict    "
         f"{minutes_label(conflict.baseline)} -> {minutes_label(conflict.replanned)}"
     )
-    typer.echo(f"Recorder free at peak {gb(free.baseline)} -> {gb(free.replanned)}")
+    typer.echo(
+        "Playback policy, booked plan only  "
+        f"{hours(play.baseline)} -> {hours(play.replanned)} value-weighted"
+    )
     typer.echo()
     for note in report.notes:
         typer.echo(note)
@@ -106,14 +123,25 @@ def _print(report: Report) -> None:
         typer.echo(f"{wake.id}  {wake.booking_changes} booking changes")
 
 
-def _load(source: Path | None) -> Report:
+def _load(source: Path | None, wake: str | None = None) -> Report:
     if source is not None and not source.is_file():
         _fail(f"not a file: {source}")
     try:
         dataset = load_timeline(source)
+        wakes = _wakes(wake)
     except (GsdaError, OSError, ValueError) as exc:
         _fail(str(exc))
-    return run_helios(dataset)
+    return run_helios(dataset, wakes=wakes)
+
+
+def _wakes(wake: str | None) -> tuple[Wake, ...] | None:
+    if wake is None:
+        return None
+    text = wake.replace("Z", "+00:00")
+    moment = datetime.fromisoformat(text)
+    if moment.tzinfo is None:
+        moment = moment.replace(tzinfo=UTC)
+    return helios_wakes(ops_at=moment.astimezone(UTC))
 
 
 def _fail(message: str) -> NoReturn:

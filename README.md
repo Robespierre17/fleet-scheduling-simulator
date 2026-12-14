@@ -1,6 +1,6 @@
-![Helios week, booked against the replan](examples/replan.png)
+![Helios week, scheduling delta](examples/replan.png)
 
-Helios Imaging, 18-24 Jan 2027. Two wakes replan the booked week: the Troll frame-sync holes switch playback to customer value, and the Tuesday review deconflicts what the lead time still allows.
+Helios Imaging, 18-24 Jan 2027. The tiles are the scheduling delta. Both plans play value-first. Oldest-first is a reference queue, not the headline.
 
 ## Run it
 
@@ -13,12 +13,12 @@ uv run fss plan --html /tmp/helios-plan.html
 uv run pytest
 ```
 
-The checked-in page is [examples/helios-plan.html](examples/helios-plan.html).
+The page is [examples/helios-plan.html](examples/helios-plan.html).
 
 ## Headline
 
-+10.04 GB delivered. Customer latency 11.9 h to 7.4 h. On-time bytes 35% to 89%. $830.83 saved. Station conflict 8 min to 0. The 1.06 GB already missing stays missing.
+Scheduling, both value-first. Net **−3.38 GB**: one rescued pass **+8.13 GB** (HELIOS-1, Troll TR-3 to TR-4, 24 Jan 05:15Z; the booked plan already keeps the 120 s that do not overlap), repoint gaps **−11.51 GB**. Value-weighted latency 7.4 h to 7.5 h. Unweighted 12.6 h to 12.8 h. On-time bytes stay 88%. Conflict 8 min to 0. Cancelled bookings **$198.73**. Trim refunds **$1,045.80**, pro rata, and only if the provider agrees.
 
-Recorder free space at the peak stays 174.57 GB. The rescued pass is after that peak, so the fleet ends 10.04 GB emptier.
+Playback policy on the booked plan: value-weighted latency 11.9 h to 7.4 h, unweighted 11.9 h to 12.6 h, on time 35% to 88%. Archive Co-op still aboard goes 54 GB to 187.96 GB. Bytes left on board stay 234.01 GB.
 
-The search is greedy, then local: one invoice, the mask, a free dish, a shortened handover. It is explainable, and it is not a global optimum. Assumptions: `fss assumptions`. Synthetic, not for operations.
+A wake at 23 Jan 20:00Z is inside the KSAT 12 h lead, so the conflict stays 482 s and delivery is −1.52 GB. `fss assumptions`. Customers are synthetic and rotate by orbit index.
