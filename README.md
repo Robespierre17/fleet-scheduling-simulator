@@ -1,5 +1,7 @@
 ![Helios week, scheduling delta](examples/replan.png)
 
+Live demo: https://robespierre17.github.io/fleet-scheduling-simulator/
+
 Helios Imaging, 18-24 Jan 2027. The tiles are the scheduling delta. Both plans play value-first. Oldest-first is a reference queue, not the headline.
 
 ## Run it
